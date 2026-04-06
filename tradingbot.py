@@ -1,13 +1,15 @@
-from lumibot.brokers import Alpaca
 from lumibot.backtesting import YahooDataBacktesting
 from lumibot.strategies.strategy import Strategy
-from lumibot.traders import Trader
 from datetime import datetime, timedelta
-from alpaca_trade_api import REST
-from polygon import RESTClient as PolygonClient
 from finbert_utils import estimate_sentiment
 import os
+import yfinance as yf
 from dotenv import load_dotenv
+
+try:
+    from polygon import RESTClient as PolygonClient
+except ImportError:
+    PolygonClient = None
 
 # Load environment variables
 load_dotenv()
@@ -34,11 +36,11 @@ class SentimentStrategy(Strategy):
         
         # Initialize Polygon client for news
         polygon_api_key = os.getenv("POLYGON_API_KEY")
-        if polygon_api_key:
+        if polygon_api_key and PolygonClient is not None:
             self.polygon_client = PolygonClient(polygon_api_key)
         else:
             self.polygon_client = None
-            print("Warning: POLYGON_API_KEY not found. News fetching may be limited.")
+            print("Warning: Polygon client/key not available. Using Yahoo Finance news fallback.")
         
         # Set sleeptime to check for trades every hour
         self.sleeptime = 3600  # 1 hour in seconds
@@ -75,29 +77,16 @@ class SentimentStrategy(Strategy):
                     if hasattr(article, 'description') and article.description:
                         news_items.append(article.description)
             
-            # Fallback: Use Alpaca news API if Polygon is not available
+            # Fallback: Use Yahoo Finance news if Polygon is not available
             if not news_items:
-                alpaca_api = REST(
-                    os.getenv("ALPACA_API_KEY"),
-                    os.getenv("ALPACA_SECRET_KEY"),
-                    base_url=os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
-                )
-                
-                end_time = datetime.now()
-                start_time = end_time - timedelta(days=days_back)
-                
-                news = alpaca_api.get_news(
-                    symbol=symbol,
-                    start=start_time.strftime("%Y-%m-%d"),
-                    end=end_time.strftime("%Y-%m-%d"),
-                    limit=10
-                )
-                
-                for article in news:
-                    if hasattr(article, 'headline') and article.headline:
-                        news_items.append(article.headline)
-                    if hasattr(article, 'summary') and article.summary:
-                        news_items.append(article.summary)
+                ticker = yf.Ticker(symbol)
+                for article in (ticker.news or [])[:10]:
+                    title = article.get("title")
+                    summary = article.get("summary")
+                    if title:
+                        news_items.append(title)
+                    if summary:
+                        news_items.append(summary)
         
         except Exception as e:
             self.log_message(f"Error fetching news: {str(e)}")
@@ -169,45 +158,27 @@ class SentimentStrategy(Strategy):
 
 
 if __name__ == "__main__":
-    # Configuration
-    ALPACA_CONFIG = {
-        "API_KEY": os.getenv("ALPACA_API_KEY"),
-        "API_SECRET": os.getenv("ALPACA_SECRET_KEY"),
-        "BASE_URL": os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets"),
-    }
-    
-    # Check if API keys are set
-    if not ALPACA_CONFIG["API_KEY"] or not ALPACA_CONFIG["API_SECRET"]:
-        print("Error: ALPACA_API_KEY and ALPACA_SECRET_KEY must be set in environment variables or .env file")
-        print("\nPlease create a .env file with:")
-        print("ALPACA_API_KEY=your_api_key")
-        print("ALPACA_SECRET_KEY=your_secret_key")
-        print("ALPACA_BASE_URL=https://paper-api.alpaca.markets  # Optional, defaults to paper trading")
-        print("POLYGON_API_KEY=your_polygon_key  # Optional, for better news access")
-        exit(1)
-    
-    # Create broker
-    broker = Alpaca(ALPACA_CONFIG)
-    
-    # Create strategy
-    strategy = SentimentStrategy(
-        broker=broker,
-        symbol="SPY",  # Trade SPY ETF (S&P 500)
-        sentiment_threshold=0.6  # Minimum confidence for sentiment-based trades
+    # Backtesting configuration
+    symbol = os.getenv("SYMBOL", "SPY")
+    sentiment_threshold = float(os.getenv("SENTIMENT_THRESHOLD", "0.6"))
+    backtest_days = int(os.getenv("BACKTEST_DAYS", "30"))
+
+    end_date = datetime.now()
+    start_date = end_date - timedelta(days=backtest_days)
+
+    print("Starting sentiment strategy in YahooDataBacktesting mode...")
+    print(f"Symbol: {symbol}")
+    print(f"Sentiment threshold: {sentiment_threshold}")
+    print(f"Backtest window: {start_date.date()} -> {end_date.date()}")
+
+    # NOTE: News sentiment still uses currently available article feeds.
+    # This runs without Alpaca credentials and is useful for dry-run testing.
+    SentimentStrategy.backtest(
+        YahooDataBacktesting,
+        start_date,
+        end_date,
+        parameters={
+            "symbol": symbol,
+            "sentiment_threshold": sentiment_threshold,
+        },
     )
-    
-    # Create trader
-    trader = Trader()
-    trader.add_strategy(strategy)
-    
-    # Run the trader
-    print("Starting sentiment-based trading bot...")
-    print(f"Trading symbol: {strategy.symbol}")
-    print(f"Sentiment threshold: {strategy.sentiment_threshold}")
-    print("Press Ctrl+C to stop")
-    
-    try:
-        trader.run_all()
-    except KeyboardInterrupt:
-        print("\nStopping trader...")
-        trader.stop_all()
